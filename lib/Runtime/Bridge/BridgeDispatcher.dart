@@ -12,6 +12,8 @@ class BridgeDispatcher {
 
   BridgeType get mode => BridgeType.sidecar;
 
+  bool get isInitialized => !Platform.isIOS && SidecarBridge().isInitialized;
+
   void setMode(BridgeType mode) {}
 
   Future<void> initialize(String bridgeJarPath) async {
@@ -35,13 +37,18 @@ class BridgeDispatcher {
 
   Stream<dynamic> invokeStreamMethod(String method, Map<String, dynamic> args) {
     if (Platform.isIOS) {
+      final actualMethod = switch (method) {
+        'aniyomiGetVideoListStream' || 'getVideoListStream' => 'getVideoList',
+        'csGetVideoListStream' => 'csGetVideoList',
+        _ => method,
+      };
       final controller = StreamController<dynamic>();
-      invokeMethod(method, args).then((data) {
+      invokeMethod(actualMethod, args).then((data) {
         if (data is List) {
           for (final item in data) {
             controller.add(item);
           }
-        } else if (data != null) {
+        } else if (data != null && data != 'completed') {
           controller.add(data);
         }
         controller.close();
@@ -65,5 +72,13 @@ class BridgeDispatcher {
       return;
     }
     SidecarBridge().dispose();
+  }
+
+  Future<void> disposeAsync() async {
+    if (Platform.isIOS) {
+      EmbeddedJvmBridge().dispose();
+      return;
+    }
+    await SidecarBridge().disposeAsync();
   }
 }

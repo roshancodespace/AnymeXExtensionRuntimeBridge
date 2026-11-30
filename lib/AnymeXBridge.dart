@@ -104,14 +104,24 @@ class AnymeXRuntimeBridge {
   /// This handles downloading, tracking progress, and initialization.
   /// Set [force] to true to re-download the Bridge JAR/APK (useful for updates).
   /// Note: The JRE is only downloaded if missing, regardless of [force].
-  static Future<void> setupRuntime(
-      {String? customDownloadUrl,
-      bool force = false,
-      String? localApkPath}) async {
+  static Future<BridgeChannelMetadata?> fetchChannelMetadata({bool isBeta = false}) {
+    return RuntimeDownloader().fetchChannelMetadata(isBeta: isBeta);
+  }
+
+  static Future<void> setupRuntime({
+    String? customDownloadUrl,
+    bool force = false,
+    String? localApkPath,
+    bool isBeta = false,
+  }) async {
     if (!isSupportedPlatform) return;
     await _initPathsAndLoadMetadata();
     await RuntimeDownloader().setupRuntime(
-        customUrl: customDownloadUrl, force: force, localApkPath: localApkPath);
+      customUrl: customDownloadUrl,
+      force: force,
+      localApkPath: localApkPath,
+      isBeta: isBeta,
+    );
   }
 
   /// Explicitly sets and loads a custom local APK.
@@ -151,6 +161,10 @@ class AnymeXRuntimeBridge {
         : await paths.bridgePath;
 
     final bridgeFile = File(bridgePath);
+    if (!Platform.isAndroid && !Platform.isIOS) {
+      await RuntimeDownloader.applyPendingBridgeUpdate(bridgePath);
+    }
+
     bool exists = await bridgeFile.exists();
 
     if (Platform.isAndroid && exists) {
@@ -346,6 +360,39 @@ class AnymeXRuntimeBridge {
         });
       } catch (e) {
         Logger.log('setUserAgent (desktop) failed: $e');
+      }
+    }
+  }
+
+  static Future<bool> setDns({
+    String mode = 'system',
+    String? url,
+    String? ip,
+  }) async {
+    if (!isSupportedPlatform) return false;
+    if (Platform.isAndroid) {
+      try {
+        final res = await _channel.invokeMethod<bool>('setDns', {
+          'mode': mode,
+          if (url != null) 'url': url,
+          if (ip != null) 'ip': ip,
+        });
+        return res ?? false;
+      } catch (e) {
+        Logger.log('setDns failed: $e');
+        return false;
+      }
+    } else {
+      try {
+        final res = await BridgeDispatcher().invokeMethod('setDns', {
+          'mode': mode,
+          if (url != null) 'url': url,
+          if (ip != null) 'ip': ip,
+        });
+        return res == 'ok' || res == true;
+      } catch (e) {
+        Logger.log('setDns (desktop) failed: $e');
+        return false;
       }
     }
   }
