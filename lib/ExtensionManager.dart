@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:get/get.dart';
@@ -9,12 +10,84 @@ import 'Services/CloudStream/CloudStreamExtensions.dart';
 import 'Services/Mangayomi/MangayomiExtensions.dart';
 import 'Services/Sora/Models/Source.dart';
 import 'Services/Sora/SoraExtensions.dart';
+import 'Settings/KvStore.dart';
 import 'anymex_extension_runtime_bridge.dart';
 import 'Logger.dart';
 
 class ExtensionManager extends GetxController {
+  static const Set<String> defaultSchemes = {
+    'dar',
+    'anymex',
+    'sugoireads',
+    'mangayomi',
+    'cloudstreamrepo',
+    'sora',
+    'tachiyomi',
+    'aniyomi',
+    'anizen',
+    'mihon',
+    'lnreader',
+    'kotatsu',
+  };
+
+  static const String _disabledManagersKey = 'disabled_extension_managers';
+
   final managers = <Extension>[].obs;
+  final disabledManagerIds = <String>{}.obs;
   final bridgeType = BridgeType.sidecar.obs;
+
+  bool isManagerEnabled(String managerId) =>
+      !disabledManagerIds.contains(managerId);
+
+  void _loadDisabledManagers() {
+    try {
+      final raw = getVal<String>(_disabledManagersKey);
+      if (raw == null || raw.isEmpty) return;
+      final list = (jsonDecode(raw) as List).map((e) => e.toString()).toSet();
+      disabledManagerIds.assignAll(list);
+    } catch (e) {
+      Logger.log('Failed to load disabled managers: $e');
+    }
+  }
+
+  Future<void> setManagerEnabled(String managerId, bool enabled) async {
+    if (enabled) {
+      disabledManagerIds.remove(managerId);
+    } else {
+      disabledManagerIds.add(managerId);
+    }
+    setVal(_disabledManagersKey, jsonEncode(disabledManagerIds.toList()));
+
+    final manager = findById(managerId);
+    if (manager == null) return;
+
+    if (!enabled) {
+      for (final type in ItemType.values) {
+        manager.getInstalledRx(type).value = [];
+        manager.getAvailableRx(type).value = [];
+        manager.getRawAvailableRx(type).value = [];
+      }
+      _refreshAllAggregatedLists();
+    } else {
+      try {
+        await manager.initialize().timeout(const Duration(seconds: 20));
+      } catch (e, s) {
+        Logger.log('Error initializing manager ${manager.id}: $e\n$s');
+      }
+      _refreshAllAggregatedLists();
+    }
+  }
+
+  Set<String> get supportedSchemes => {
+        ...defaultSchemes,
+        for (final manager in managers)
+          ...manager.schemes.map((s) => s.toLowerCase()),
+      };
+
+  static Set<String> get allSupportedSchemes =>
+      Get.isRegistered<ExtensionManager>()
+          ? Get.find<ExtensionManager>().supportedSchemes
+          : defaultSchemes;
 
 
   void setBridgeType(BridgeType type) {
@@ -37,6 +110,7 @@ class ExtensionManager extends GetxController {
   @override
   void onInit() {
     super.onInit();
+    _loadDisabledManagers();
     _initDefaultManagers();
   }
 
@@ -50,6 +124,8 @@ class ExtensionManager extends GetxController {
       LnReaderExtensions(),
       StremioExtensions(),
       NuvioPluginExtensions(),
+      SeanimeExtensions(),
+      AidokuExtensions(),
     ]);
 
     await onRuntimeBridgeInitialization();
@@ -65,19 +141,19 @@ class ExtensionManager extends GetxController {
         [
           if (Platform.isAndroid) ...[
             AniyomiExtensions(),
+            TsundokuExtensions(),
             CloudStreamExtensions(),
             KotatsuExtensions(),
-            TsundokuExtensions(),
-            IReaderExtensions(),
+            ShosetsuExtensions(),
           ] else if (Platform.isWindows ||
               Platform.isLinux ||
               Platform.isMacOS ||
               Platform.isIOS) ...[
             DesktopAniyomiExtensions(),
+            DesktopTsundokuExtensions(),
             DesktopCloudStreamExtensions(),
             DesktopKotatsuExtensions(),
-            DesktopTsundokuExtensions(),
-            DesktopIReaderExtensions(),
+            ShosetsuExtensions(),
           ],
         ],
         insertAtStart: true,
@@ -95,14 +171,13 @@ class ExtensionManager extends GetxController {
   }) async {
     bool listChanged = false;
     int insertIndex = 0;
+    final toInitialize = <Extension>[];
 
     for (final manager in newManagers) {
       final existingManager = managers
           .firstWhereOrNull((m) => m.runtimeType == manager.runtimeType);
 
       if (existingManager != null && !force) continue;
-
-      onManagerInitializing?.call(manager.id);
 
       if (existingManager == null) {
         if (insertAtStart) {
@@ -111,20 +186,15 @@ class ExtensionManager extends GetxController {
           managers.add(manager);
         }
         listChanged = true;
-      }
 
-      try {
-        await (existingManager ?? manager).initialize();
-      } catch (e, s) {
-        Logger.log('Error initializing manager ${manager.id}: $e\n$s');
-      }
-
-      if (existingManager == null) {
         for (final type in ItemType.values) {
           _workers.addAll([
             ever(
               manager.getInstalledRx(type),
-              (_) => _scheduleAggregatedUpdate(type),
+              (List<Source> list) {
+                manager.saveCachedInstalled(type, list);
+                _scheduleAggregatedUpdate(type);
+              },
             ),
             ever(
               manager.getAvailableRx(type),
@@ -133,6 +203,24 @@ class ExtensionManager extends GetxController {
           ]);
         }
       }
+
+      final target = existingManager ?? manager;
+      if (isManagerEnabled(target.id)) {
+        toInitialize.add(target);
+      }
+    }
+
+    const batchSize = 3;
+    for (var i = 0; i < toInitialize.length; i += batchSize) {
+      final batch = toInitialize.skip(i).take(batchSize).toList();
+      await Future.wait(batch.map((target) async {
+        onManagerInitializing?.call(target.id);
+        try {
+          await target.initialize().timeout(const Duration(seconds: 20));
+        } catch (e, s) {
+          Logger.log('Error initializing manager ${target.id}: $e\n$s');
+        }
+      }));
     }
 
     if (listChanged) {
@@ -167,10 +255,12 @@ class ExtensionManager extends GetxController {
   }
 
   void _updateAggregatedLists(ItemType type) {
+    final enabledManagers =
+        managers.where((m) => isManagerEnabled(m.id)).toList();
     final installedList =
-        managers.expand((m) => m.getInstalledRx(type).value).toList();
+        enabledManagers.expand((m) => m.getInstalledRx(type).value).toList();
     final availableList =
-        managers.expand((m) => m.getAvailableRx(type).value).toList();
+        enabledManagers.expand((m) => m.getAvailableRx(type).value).toList();
 
     switch (type) {
       case ItemType.anime:
@@ -194,14 +284,30 @@ class ExtensionManager extends GetxController {
       return;
     }
 
-    final futures = <Future>[];
-    for (final manager in managers) {
-      if (manager.supportsAnime) futures.add(manager.fetchAnimeExtensions());
-      if (manager.supportsManga) futures.add(manager.fetchMangaExtensions());
-      if (manager.supportsNovel) futures.add(manager.fetchNovelExtensions());
+    const batchSize = 3;
+    final list = managers.toList();
+    for (var i = 0; i < list.length; i += batchSize) {
+      final batch = list.skip(i).take(batchSize).toList();
+      final futures = <Future>[];
+      for (final manager in batch) {
+        if (manager.supportsAnime) {
+          futures.add(
+            manager.fetchAnimeExtensions().then((_) => manager.markRepoFetched(ItemType.anime)),
+          );
+        }
+        if (manager.supportsManga) {
+          futures.add(
+            manager.fetchMangaExtensions().then((_) => manager.markRepoFetched(ItemType.manga)),
+          );
+        }
+        if (manager.supportsNovel) {
+          futures.add(
+            manager.fetchNovelExtensions().then((_) => manager.markRepoFetched(ItemType.novel)),
+          );
+        }
+      }
+      await Future.wait(futures);
     }
-
-    await Future.wait(futures);
     _refreshAllAggregatedLists();
   }
 
@@ -252,13 +358,22 @@ class ExtensionManager extends GetxController {
       Extension manager, ItemType type) async {
     switch (type) {
       case ItemType.anime:
-        if (manager.supportsAnime) await manager.fetchAnimeExtensions();
+        if (manager.supportsAnime) {
+          await manager.fetchAnimeExtensions();
+          manager.markRepoFetched(ItemType.anime);
+        }
         break;
       case ItemType.manga:
-        if (manager.supportsManga) await manager.fetchMangaExtensions();
+        if (manager.supportsManga) {
+          await manager.fetchMangaExtensions();
+          manager.markRepoFetched(ItemType.manga);
+        }
         break;
       case ItemType.novel:
-        if (manager.supportsNovel) await manager.fetchNovelExtensions();
+        if (manager.supportsNovel) {
+          await manager.fetchNovelExtensions();
+          manager.markRepoFetched(ItemType.novel);
+        }
         break;
     }
   }
@@ -378,6 +493,12 @@ Extension getSourceManager(Source source) {
     if (manager != null) return manager;
   }
 
+  if (source is TsundokuSource) {
+    return em.findById('tsundoku') ?? em.findById('tsundoku-desktop')!;
+  }
+  if (source is SeanimeSource) return em.findById('seanime')!;
+  if (source is ShosetsuSource) return em.findById('shosetsu')!;
+  if (source is AidokuSource) return em.findById('aidoku')!;
   if (source is ASource) {
     return em.findById('aniyomi') ?? em.findById('aniyomi-desktop')!;
   }
@@ -391,12 +512,6 @@ Extension getSourceManager(Source source) {
   }
   if (source is LegadoSource) return em.findById('legado')!;
   if (source is LSource) return em.findById('lnreader')!;
-  if (source is TSource) {
-    return em.findById('tsundoku') ?? em.findById('tsundoku-desktop')!;
-  }
-  if (source is ISource) {
-    return em.findById('ireader') ?? em.findById('ireader-desktop')!;
-  }
 
   final repoUrl = (source.repo ?? source.baseUrl ?? '').toLowerCase();
   if (repoUrl.contains('nuvio')) {
